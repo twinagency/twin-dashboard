@@ -85,7 +85,7 @@ const catalogue = () => ({
     free: false, purchased: false, received: false, createdAt: "2026-11-01T00:00:00Z" }],
   blur: 16, admin: false, enabled: true, canSend: true, chatUrl: "https://t.me/fixture", purchaseNote: "", bundles: [], rewards: null,
   tonEnabled: true, tonWalletAddress: "UQ-fixture-wallet", tonPerStar: 0.01, tonNanotonPerStar: 10_000_000, tonNanotonPerUsd: null,
-  tonDiscountPercent: 0, tonReturnUrl: null, starTipAmounts: null,
+  tonDiscountPercent: 0, tonReturnUrl: null, starTipAmounts: null, ...(tonTips ? { tonNanotonPerUsd: 100_000_000 } : {}),
 });
 // Wire fake of POST /api/catalogue/fixture, answering by `action` like the server: ton_checkout mints a NEW order every call.
 let actions: string[];
@@ -97,9 +97,10 @@ function checkoutStatus() {
   return { status: "checkout", retryAfterSeconds: Math.max(0, Math.ceil((starsAttemptAt + 60_000 - Date.now()) / 1000)) };
 }
 let orderSeq = 0;
+let tonTips = false; // G29 r1: the TON tip sheet needs a USD rate
 beforeEach(() => {
   actions = []; tonStatusPolls = []; wallet.sends = []; wallet.next = []; clockOffset = 0; invoiceCallbackStatus = "paid";
-  invoiceOpens = 0; starsAttemptAt = null;
+  invoiceOpens = 0; starsAttemptAt = null; tonTips = false;
   dom.window.sessionStorage.clear(); dom.window.localStorage.clear();
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
@@ -108,6 +109,10 @@ beforeEach(() => {
     if (action === "ton_checkout") {
       const n = ++orderSeq; const orderId = `aaaaaaaa-0000-4000-8000-${String(n).padStart(12, "0")}`;
       return Response.json({ orderId, memo: `memo${n}`, toAddress: "UQ-fixture-wallet", amountNanoton: 1_000_000_000, comment: `memo${n}` });
+    }
+    if (action === "ton_tip") {
+      const n = ++orderSeq; const orderId = `cccccccc-0000-4000-8000-${String(n).padStart(12, "0")}`;
+      return Response.json({ tonEnabled: true, orderId, memo: `tip${n}`, toAddress: "UQ-fixture-wallet", amountNanoton: 500_000_000, comment: `tip${n}` });
     }
     if (action === "ton_status") { tonStatusPolls.push(String(body.orderId)); return Response.json({ status: "pending" }); }
     if (action === "checkout") return Response.json({ orderId: "bbbbbbbb-0000-4000-8000-000000000001", invoiceUrl: "https://t.me/$fixture-invoice", status: "pending" });
@@ -231,4 +236,55 @@ test("F2b: after the TON poll gives up with the order still pending, the Stars b
   if (!stars.disabled) { await act(async () => { stars.click(); }); await tick(60); }
   assert.equal(count("checkout"), 0, "no Stars order while the TON order for the same item is unconfirmed");
   assert.equal(invoiceOpens, 0, "no Stars invoice while the TON order for the same item is unconfirmed");
+});
+
+// G29 r1 (#416 Opus final, major 1): payTip had the same bare catch as payWithTon. A bridge error after the hand-off read as
+// "Payment cancelled." and dropped the tip's orderId, so the next tap minted a new ton_tip memo and asked for a second transfer.
+async function mountAndOpenTip() {
+  tonTips = true;
+  const { default: Catalogue } = await import("../../app/catalogue/[slug]/Catalogue");
+  document.body.innerHTML = '<div id="root"></div>';
+  root = createRoot(document.getElementById("root")!);
+  await act(async () => { root!.render(<Catalogue slug="fixture" preview={false} />); });
+  await tick();
+  const bar = document.querySelector<HTMLButtonElement>(".cat-tip-bar-button");
+  assert.ok(bar, "tip bar rendered");
+  await act(async () => { bar.click(); });
+  await tick();
+}
+const tipNotice = () => document.querySelector(".cat-tip-sheet")?.textContent ?? "";
+async function tapTipAndFinish() {
+  const send = document.querySelector<HTMLButtonElement>(".cat-tip-sheet .cat-tip-send");
+  assert.ok(send && !send.disabled, "tip send button present and enabled");
+  await act(async () => { send.click(); });
+  await tick(60);
+  clockOffset += 6 * 60_000;
+  await tick(60);
+}
+
+test("control: a TON tip the wallet user-rejects reads as cancelled", async () => {
+  wallet.next = [new tonSdk.UserRejectsError()];
+  await mountAndOpenTip();
+  await tapTipAndFinish();
+  assert.equal(count("ton_tip"), 1);
+  assert.equal(wallet.sends.length, 1);
+  assert.match(tipNotice(), /Payment cancelled/);
+});
+
+test("r1-1a: a non-reject wallet error after the tip hand-off must not be reported as cancelled", async () => {
+  wallet.next = [bridgeTimeout()];
+  await mountAndOpenTip();
+  await tapTipAndFinish();
+  assert.equal(wallet.sends.length, 1, "harness: the transfer was handed to the wallet");
+  assert.doesNotMatch(tipNotice(), /cancelled/i, "an unconfirmed tip transfer must not be shown as refused");
+  assert.ok(tonStatusPolls.length >= 1, "the handed-off tip order is polled");
+});
+
+test("r1-1b: after a bridge error, tapping the tip again re-checks the kept order, no second memo or transfer", async () => {
+  wallet.next = [bridgeTimeout(), "ok"];
+  await mountAndOpenTip();
+  await tapTipAndFinish();
+  await tapTipAndFinish();
+  assert.equal(count("ton_tip"), 1, "second tap must poll the kept tip order, not mint a new memo");
+  assert.equal(wallet.sends.length, 1, "second tap must not ask the wallet for a second transfer");
 });

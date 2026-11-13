@@ -20,8 +20,12 @@ if (withModuleMocks(import.meta.url, { controls: 1, rest: 1 })) {
 const CLONE = "00000000-0000-4000-8000-0000000000c1";
 let active = 0;
 let peak = 0;
+let started = 0;
+const logs: Array<Record<string, unknown>> = [];
+const realSetTimeout = globalThis.setTimeout; // kept before mock.timers replaces the global
 const releases: Array<() => void> = [];
 const ingest = async () => {
+  started++;
   active++;
   peak = Math.max(peak, active);
   await new Promise<void>(resolve => releases.push(resolve));
@@ -40,7 +44,7 @@ mock.module("@/lib/creator-dashboard-identity", { namedExports: {
 } });
 mock.module("@/lib/form-origin", { namedExports: { trustedFormOrigin: () => true } });
 mock.module("@/lib/supabase", { namedExports: { supabaseAdmin: {
-  from: () => ({ insert: () => Promise.resolve({ error: null }) }),
+  from: (table: string) => ({ insert: (row: Record<string, unknown>) => { logs.push({ table, ...row }); return Promise.resolve({ error: null }); } }),
   storage: { from: () => ({ upload: async () => ({ error: null }) }) },
 } } });
 mock.module("@/app/media/actions", { namedExports: { uploadPhoto: ingest, uploadVideo: ingest } });
@@ -55,7 +59,7 @@ async function postVideo(name: string) {
   fd.append("files", new File([new Uint8Array(1024)], name, { type: "video/mp4" }));
   return POST(new realNextServer.NextRequest("https://fixture.invalid/creator-auth/ppv-upload", { method: "POST", body: fd, duplex: "half" } as ConstructorParameters<typeof realNextServer.NextRequest>[1]));
 }
-const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+const settle = () => new Promise(resolve => realSetTimeout(resolve, 50));
 async function drain() {
   // A fixed route may queue jobs behind a semaphore: keep releasing until no ingest is waiting.
   for (let round = 0; round < 50; round++) {
@@ -88,6 +92,36 @@ test("F1: four accepted PPV uploads still processing never run more than 2 whole
   assert.ok(statuses.every(status => status === 200 || status === 429), `fixture: each upload is accepted or deferred (${statuses})`);
   assert.ok(statuses.filter(status => status === 200).length >= 1, `a limiter that refuses everything is not a fix (${statuses})`);
   assert.ok(peak <= 2, `${peak} catalogue ingests ran at once (each buffers the whole file, up to 512 MiB); statuses ${statuses}`);
+  await drain();
+});
+
+// G29 r1 (#416 Opus final, major 2): a hung ingest held its slot forever (both hung = nothing else ever ran), and the wait queue
+// had no depth bound, so staged temp files piled up on disk.
+const lost = () => logs.filter(row => row.table === "system_logs" && row.source === "creator-ppv-upload" && String(row.message).includes("LOST"));
+
+test("r1-2a: an ingest that never settles frees its slot after the timeout and is logged as LOST", async () => {
+  await drain();
+  logs.length = 0; started = 0;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    for (const name of ["hung-1.mp4", "hung-2.mp4", "next.mp4"]) { assert.equal((await postVideo(name)).status, 200); await settle(); }
+    assert.equal(started, 2, "harness: two hung ingests hold both slots, the third waits");
+    mock.timers.tick(16 * 60_000);
+    await settle();
+    assert.equal(started, 3, "a timed-out ingest must free its slot for the next file");
+    assert.ok(lost().length >= 2, `each timed-out ingest leaves a LOST system_logs row (${lost().length})`);
+  } finally { mock.timers.reset(); }
+  await drain();
+});
+
+test("r1-2b: past the wait-queue cap a new upload is refused with 429 and logged", async () => {
+  await drain();
+  logs.length = 0;
+  const statuses: number[] = [];
+  for (let i = 0; i < 12; i++) { statuses.push((await postVideo(`q${i}.mp4`)).status); await settle(); }
+  assert.ok(statuses.includes(429), `the wait queue must be bounded (${statuses})`);
+  assert.ok(statuses.slice(0, 4).every(status => status === 200), `the first uploads are still accepted (${statuses})`);
+  assert.ok(logs.some(row => row.table === "system_logs" && String(row.message).includes("REFUSED")), "a 429 refusal is logged");
   await drain();
 });
 }
