@@ -66,15 +66,24 @@ async function storeUpload(accountId: string, cloneId: string, kind: "photo" | "
 
 // At most two whole-file ingests at once: each reads the file into memory and
 // compresses it in the one process that also serves the operator UI and the
-// public API. Later files wait staged on disk, in arrival order.
+// public API. Later files wait staged on disk, in arrival order, up to
+// MAX_WAITING; past that an upload is refused (429) and logged. An ingest that
+// never settles gives its slot back after INGEST_TIMEOUT_MS and is logged LOST.
 const MAX_INGESTS = 2;
+const MAX_WAITING = 6;
+const INGEST_TIMEOUT_MS = 15 * 60_000;
 let ingests = 0;
+let jobs = 0; // accepted and not finished: running, waiting or about to wait
 const ingestQueue: Array<() => void> = [];
 async function ingestSlot(run: () => Promise<void>) {
   if (ingests < MAX_INGESTS) ingests++;
   else await new Promise<void>(resolve => ingestQueue.push(resolve));
-  try { await run(); }
-  finally { const next = ingestQueue.shift(); if (next) next(); else ingests--; }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([run(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`ingest timed out after ${INGEST_TIMEOUT_MS / 60_000} min, it may still land`)), INGEST_TIMEOUT_MS);
+    })]);
+  } finally { clearTimeout(timer); const next = ingestQueue.shift(); if (next) next(); else ingests--; }
 }
 
 export async function POST(req: NextRequest) {
@@ -102,15 +111,18 @@ export async function POST(req: NextRequest) {
     // Reply as soon as the file is staged; compression and pricing run after
     // the response, so a long iPhone video never trips the proxy timeout and
     // the page never retries (and duplicates) a file that is still processing.
+    if (jobs >= MAX_INGESTS + MAX_WAITING)
+      return await refuse("Too many uploads are processing. Please try again in a few minutes.", 429, `${file.name}, queue full`);
     const job = staged;
     staged = undefined;
+    jobs++;
     after(async () => {
       try { await ingestSlot(() => storeUpload(creator.accountId, cloneId, kind, file)); }
       catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error("[ppv-upload] failed", { cloneId, error: message });
         await supabaseAdmin.from("system_logs").insert({ clone_id: cloneId, level: "error", source: "creator-ppv-upload", message: `Creator PPV upload LOST (${file.name}): ${message}` }).then(() => undefined, () => undefined);
-      } finally { await job.dispose().catch(() => undefined); }
+      } finally { jobs--; await job.dispose().catch(() => undefined); }
     });
     return reply({ ok: true }, 200);
   } catch (error) {

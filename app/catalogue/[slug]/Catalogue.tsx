@@ -142,6 +142,7 @@ export default function Catalogue({ slug, preview }: { slug: string; preview: bo
   // until our server settles or expires it, so a fan is never asked to pay twice.
   const [railLock, setRailLock] = useState<Record<string, 'stars' | 'ton'>>({});
   const tonOrders = useRef(new Map<string, string>());
+  const tonTipOrder = useRef<{ usd: number; orderId: string } | null>(null);
   const lockRail = (key: string, rail: 'stars' | 'ton' | null) => setRailLock(previous => {
     const next = { ...previous }; if (rail) next[key] = rail; else delete next[key]; return next;
   });
@@ -365,6 +366,39 @@ export default function Catalogue({ slug, preview }: { slug: string; preview: bo
     }
     return tonConnectRef.current;
   }
+  // Hands one transfer to the wallet. Only a wallet rejection, or a failure before
+  // the wallet saw the transfer, is a cancel. Any other error may follow a
+  // broadcast, so it reads as sent and the caller keeps and checks the order.
+  async function handToWallet(begin: Record<string, unknown>): Promise<'sent' | 'cancelled'> {
+    const payload = beginCell().storeUint(0, 32).storeStringTail(String(begin.comment)).endCell().toBoc().toString('base64');
+    let handed = false;
+    try {
+      const ui = tonConnect();
+      // sendTransaction throws if no wallet is connected; open the wallet picker first.
+      const alreadyConnected = ui.connected;
+      if (!alreadyConnected) await ui.connectWallet();
+      if (!alreadyConnected) logEvent('wallet_connected', { rail: 'ton' });
+      handed = true;
+      await ui.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 300,
+        messages: [{ address: String(begin.toAddress), amount: String(begin.amountNanoton), payload }],
+      });
+      return 'sent';
+    } catch (e) { return !handed || e instanceof UserRejectsError ? 'cancelled' : 'sent'; }
+  }
+  // Polls our server for one TON order for up to 5 minutes. Only a confirmed
+  // status from our server unlocks anything, never sendTransaction resolving.
+  async function pollTon(orderId: string): Promise<'confirmed' | 'expired' | 'pending' | 'gone'> {
+    const deadline = Date.now() + 5 * 60_000;
+    while (Date.now() < deadline) {
+      if (!mounted.current) return 'gone';
+      const status = await read('ton_status', { orderId });
+      if (status.status === 'confirmed' || status.status === 'delivered') return 'confirmed';
+      if (status.status === 'expired') return 'expired';
+      await new Promise(resolve => window.setTimeout(resolve, 3000));
+    }
+    return mounted.current ? 'pending' : 'gone';
+  }
   async function payWithTon(type: 'photo' | 'video' | 'bundle', id: string) {
     if (sending.current) return;
     if (data?.admin) { setNotice('Owner preview. Payments are disabled here.'); return; }
@@ -377,45 +411,19 @@ export default function Catalogue({ slug, preview }: { slug: string; preview: bo
       let orderId = tonOrders.current.get(key);
       if (!orderId) {
         const begin = await read('ton_checkout', { type, id });
-        const payload = beginCell().storeUint(0, 32).storeStringTail(String(begin.comment)).endCell().toBoc().toString('base64');
-        let handed = false;
-        try {
-          const ui = tonConnect();
-          // sendTransaction throws if no wallet is connected; open the wallet picker first.
-          const alreadyConnected = ui.connected;
-          if (!alreadyConnected) await ui.connectWallet();
-          if (!alreadyConnected) logEvent('wallet_connected', { rail: 'ton' });
-          handed = true;
-          await ui.sendTransaction({
-            validUntil: Math.floor(Date.now() / 1000) + 300,
-            messages: [{ address: String(begin.toAddress), amount: String(begin.amountNanoton), payload }],
-          });
-        } catch (e) {
-          // Only a wallet rejection, or a failure before the wallet saw the
-          // transfer, is a cancel. Any other error may follow a broadcast, so the
-          // order is kept and checked below, never shown as refused.
-          if (!handed || e instanceof UserRejectsError) {
-            logEvent('pay_cancel', { mediaType: type, mediaId: id, rail: 'ton' });
-            setNotice('Payment cancelled. You have not unlocked this item.'); return;
-          }
+        if (await handToWallet(begin) === 'cancelled') {
+          logEvent('pay_cancel', { mediaType: type, mediaId: id, rail: 'ton' });
+          setNotice('Payment cancelled. You have not unlocked this item.'); return;
         }
         orderId = String(begin.orderId);
         tonOrders.current.set(key, orderId); lockRail(key, 'ton');
       }
       if (!mounted.current) return;
       setTonPhase('confirming');
-      const deadline = Date.now() + 5 * 60_000;
-      while (Date.now() < deadline) {
-        if (!mounted.current) return;
-        const status = await read('ton_status', { orderId });
-        // Only a confirmed status from our server unlocks anything, never the
-        // sendTransaction promise resolving.
-        if (status.status === 'confirmed' || status.status === 'delivered') { await finishCheckout(type, id); return; }
-        if (status.status === 'expired') { tonOrders.current.delete(key); lockRail(key, null); setNotice('This payment expired. You can try again.'); return; }
-        await new Promise(resolve => window.setTimeout(resolve, 3000));
-        if (!mounted.current) return;
-      }
-      setNotice('Still confirming on TON. Reopen this item in a moment to check again.');
+      const outcome = await pollTon(orderId);
+      if (outcome === 'confirmed') await finishCheckout(type, id);
+      else if (outcome === 'expired') { tonOrders.current.delete(key); lockRail(key, null); setNotice('This payment expired. You can try again.'); }
+      else if (outcome === 'pending') setNotice('Still confirming on TON. Reopen this item in a moment to check again.');
     } catch (e) { setNotice(e instanceof Error ? e.message : 'Could not start TON payment. Please try again.'); }
     finally { sending.current = false; if (mounted.current) { setBusy(false); setCommerceBusy(false); setTonPhase(null); } }
   }
@@ -487,33 +495,20 @@ export default function Catalogue({ slug, preview }: { slug: string; preview: bo
     logEvent('tap_tip', { rail: 'ton' });
     sending.current = true; setTipPhase('opening'); setTipNotice('');
     try {
-      const begin = await read('ton_tip', { usd });
-      const payload = beginCell().storeUint(0, 32).storeStringTail(String(begin.comment)).endCell().toBoc().toString('base64');
-      try {
-        const ui = tonConnect();
-        const alreadyConnected = ui.connected;
-        if (!alreadyConnected) await ui.connectWallet();
-        if (!alreadyConnected) logEvent('wallet_connected', { rail: 'ton' });
-        await ui.sendTransaction({
-          validUntil: Math.floor(Date.now() / 1000) + 300,
-          messages: [{ address: String(begin.toAddress), amount: String(begin.amountNanoton), payload }],
-        });
-      } catch {
-        logEvent('pay_cancel', { rail: 'ton' });
-        setTipNotice('Payment cancelled.'); return;
+      // A tip already handed to the wallet is only re-checked, whatever amount is picked now.
+      let kept = tonTipOrder.current;
+      if (kept) setTipPick(kept.usd as TipPresetUsd);
+      else {
+        const begin = await read('ton_tip', { usd });
+        if (await handToWallet(begin) === 'cancelled') { logEvent('pay_cancel', { rail: 'ton' }); setTipNotice('Payment cancelled.'); return; }
+        kept = tonTipOrder.current = { usd, orderId: String(begin.orderId) };
       }
       if (!mounted.current) return;
       setTipPhase('confirming');
-      const deadline = Date.now() + 5 * 60_000;
-      while (Date.now() < deadline) {
-        if (!mounted.current) return;
-        const status = await read('ton_status', { orderId: begin.orderId });
-        if (status.status === 'confirmed' || status.status === 'delivered') { setTipDone(true); return; }
-        if (status.status === 'expired') { setTipNotice('This payment expired. You can try again.'); return; }
-        await new Promise(resolve => window.setTimeout(resolve, 3000));
-        if (!mounted.current) return;
-      }
-      setTipNotice('Still confirming on TON. Check back in a moment.');
+      const outcome = await pollTon(kept.orderId);
+      if (outcome === 'confirmed') { tonTipOrder.current = null; setTipDone(true); }
+      else if (outcome === 'expired') { tonTipOrder.current = null; setTipNotice('This payment expired. You can try again.'); }
+      else if (outcome === 'pending') setTipNotice('Still confirming on TON. Tap again to check, without paying again.');
     } catch (e) { setTipNotice(e instanceof Error ? e.message : 'Could not start payment. Please try again.'); }
     finally { sending.current = false; if (mounted.current) setTipPhase(null); }
   }
