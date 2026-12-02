@@ -18,10 +18,10 @@ export async function agencyIdentity(token: string | undefined): Promise<AgencyI
 
 // Builds the SAME identity shape a real login produces, but keyed directly by
 // agency id instead of a Supabase Auth token. There is no session to verify
-// here: the ONLY caller is lib/view-as.ts's activeViewAs(), which has already
-// re-verified a live master-admin session before it will look up this id, so
-// this function must never be reachable from anything that accepts a token,
-// header or cookie value from an untrusted caller directly.
+// here. View-as re-verifies a live master-admin session; the CRM roster
+// bridge independently verifies its server signature and configured owner
+// and agency before calling. Other callers need an equally verified scope.
+// Never expose this function directly to an untrusted token, header or cookie.
 export async function agencyIdentityById(agencyId: string): Promise<AgencyIdentity | null> {
   const db = serviceClient();
   const [agency, assigned] = await Promise.all([
