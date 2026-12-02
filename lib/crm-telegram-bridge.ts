@@ -6,7 +6,8 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 export type BridgeClaims = {
   iss: "twin-crm";
-  aud: typeof CRM_TELEGRAM_AUDIENCE;
+  aud: typeof CRM_TELEGRAM_AUDIENCE | "twin-telegram-crm-read-v1";
+  read?: unknown;
   sub: string;
   agency_id: string;
   creator_ids: string[];
@@ -32,6 +33,7 @@ export function verifyBridgeRequest(
   header: string | null,
   config: BridgeConfig,
   now = Math.floor(Date.now() / 1000),
+  audience: BridgeClaims["aud"] = CRM_TELEGRAM_AUDIENCE,
 ): BridgeClaims | null {
   if (!header?.startsWith("Bearer ") || header.length > 8192) return null;
   const parts = header.slice(7).split(".");
@@ -53,7 +55,8 @@ export function verifyBridgeRequest(
   if (!claims || typeof claims !== "object" || Array.isArray(claims)) return null;
   const c = claims as Partial<BridgeClaims>;
   if (
-    c.iss !== "twin-crm" || c.aud !== CRM_TELEGRAM_AUDIENCE ||
+    c.iss !== "twin-crm" || c.aud !== audience ||
+    (audience === CRM_TELEGRAM_AUDIENCE && c.read !== undefined) ||
     c.sub !== config.ownerId || c.agency_id !== config.agencyId ||
     !Number.isSafeInteger(c.iat) || !Number.isSafeInteger(c.exp) ||
     typeof c.iat !== "number" || typeof c.exp !== "number" ||
