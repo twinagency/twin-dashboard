@@ -17,7 +17,7 @@ function header(read:unknown=base, aud=CRM_TELEGRAM_READ_AUDIENCE, creatorIds=[c
 async function main(){
   Object.assign(process.env,{TELEGRAM_CRM_BRIDGE_SECRET:secret,TELEGRAM_CRM_BRIDGE_OWNER_ID:owner,TELEGRAM_CRM_BRIDGE_AGENCY_ID:agency,SUPABASE_URL:"https://telegram-fixture.supabase.co",SUPABASE_SERVICE_KEY:"fixture-key",BOT_V2_URL:"https://worker-fixture.invalid"});
   const original=globalThis.fetch;
-  let assigned=[clone,foreign], calls=0, failV2=false;
+  let assigned=[clone,foreign], calls=0, failV2=false, businessObserved=false;
   const requested:string[]=[];
   globalThis.fetch=async(input,init)=>{
     calls++;
@@ -28,6 +28,12 @@ async function main(){
       const data=u.pathname==="/api/fans"?[{chatId:123456,name:"Fixture fan",lastSeen:stamp},{chatId:123457,name:"Virtual fan",lastSeen:stamp}]:
         u.pathname==="/api/chat-history"?(assert.equal(u.searchParams.get("chatId"),"123456"),{history:[{id:"v2-1",at:stamp,role:"assistant",content:"Current message",delivery:"acknowledged"}],hasMore:false}):null;
       assert(data);return new Response(JSON.stringify(data),{headers:{"content-type":"application/json"}});
+    }
+    if(u.hostname==="api.telegram.org"){
+      assert(businessObserved);
+      assert.equal(method,"POST");assert.equal(u.pathname,"/botfixture-bot-token/getBusinessConnection");
+      assert.deepEqual(JSON.parse(String(init?.body)),{business_connection_id:"fixture-connection"});
+      return new Response(JSON.stringify({ok:true,result:{is_enabled:true,user:{username:"fixture_business"},rights:{can_manage_stories:true}}}),{headers:{"content-type":"application/json"}});
     }
     assert.equal(u.hostname,"telegram-fixture.supabase.co");
     const table=u.pathname.split("/").pop()!, sel=u.searchParams.get("select")??"";
@@ -42,6 +48,7 @@ async function main(){
       if(sel==="id,name"){within("id",clone);data=[{id:clone,name:"Fixture creator"}];}
       else if(sel==="id,name,slug,engine,status,business_username"){exact("id",clone);assert(u.searchParams.get("bot_token"));data={id:clone,name:"Fixture creator",slug:"fixture",engine:"v2",status:"active",business_username:"fixture"};}
       else if(sel==="intake"){within("id",clone);data=[];}
+      else if(sel==="bot_token"){exact("id",clone);data={bot_token:"fixture-bot-token"};}
       else {exact("id",clone);scoped("id");assert(!sel.includes("bot_token"));data={photos_enabled:true,drip_enabled:true,drip_steps:[],onboarding_steps:[]};}
     }
     else if(table==="users"){exact("clone_id",clone);scoped();
@@ -54,7 +61,14 @@ async function main(){
       if(sel==="storage_path"){within("clone_id",clone);data=[{storage_path:"fixture/a.png"}];}
       else {exact("clone_id",clone);scoped();data=[{id:media,image_name:"Fixture image",storage_path:"fixture/a.png",caption:"Fixture photo",star_value:20,is_free:false,created_at:stamp}];}
     }
-    else if(table==="videos"||table==="photo_bundles"){within("clone_id",clone);data=[];}
+    else if(table==="videos"){
+      if(sel==="storage_path"){within("clone_id",clone);data=[{storage_path:"fixture/a.png"}];}
+      else {exact("clone_id",clone);scoped();data=[{id:media,caption:"Fixture clip",storage_path:"fixture/a.png",star_value:30,is_free:false,created_at:stamp}];}
+    }
+    else if(table==="photo_bundles"){
+      if(sel==="photo_bundle_items(storage_path)"){within("clone_id",clone);data=[{photo_bundle_items:[{storage_path:"fixture/a.png"}]}];}
+      else {exact("clone_id",clone);scoped();data=[{id:media,name:"Fixture bundle",caption:"Fixture description",star_price:40,created_at:stamp,photo_bundle_items:[{id:media,storage_path:"fixture/a.png",sort_order:0}]}];}
+    }
     else if(u.pathname==="/storage/v1/object/sign/media"){
       assert.equal(method,"POST");assert.deepEqual(JSON.parse(String(init?.body)).paths,["fixture/a.png"]);
       data=[{path:"fixture/a.png",signedURL:"/object/sign/media/fixture/a.png?token=fixture"}];
@@ -65,7 +79,7 @@ async function main(){
       assert.equal(method,"POST");assert.deepEqual(JSON.parse(String(init?.body)).p_clone_ids,[clone]);data=table.endsWith("earnings")?[{clone_id:clone,stars:100}]:[];
     }
     else if(table==="telegram_creator_payouts"){within("clone_id",clone);data=[];}
-    else if(table==="v2arch_messages"){exact("creator_id",clone);data=null;}
+    else if(table==="v2arch_messages"){exact("creator_id",clone);data=businessObserved?{route:"fixture-connection",occurred_at:stamp}:null;}
     else if(table==="system_logs"){exact("clone_id",clone);scoped();data=[{id:1,ts:stamp,level:"info",source:"fixture",detail:"private details"}];}
     else if(table==="creator_clone_links"){exact("clone_id",clone);data=[{creator_account_id:acct}];}
     else if(table==="creator_agency_assignments"){exact("agency_id",agency);within("creator_account_id",acct);data=[{creator_account_id:acct}];}
@@ -100,6 +114,20 @@ async function main(){
       if(view==="activity"){assert(!JSON.stringify(d).includes("private details"));}
       if(view==="onboarding"){assert.equal(d.accounts[0].questionnaire_completed,null);assert(!JSON.stringify(d).includes("not-projected"));}
     }
+    for(const media of ["video","bundle"] as const){
+      const rsp=await invoke(header({...base,view:"vault",media}));
+      const d=(await rsp.json()).data;
+      assert.equal(rsp.status,200,JSON.stringify({media,requested}));
+      assert.equal(d.items[0].kind,media);
+      assert(d.items[0].preview_url?.startsWith("https://telegram-fixture.supabase.co/storage/v1/object/sign/media/"));
+      if(media==="bundle")assert.equal(d.items[0].item_count,1);
+    }
+    businessObserved=true;
+    const businessRsp=await invoke(header({...base,view:"business"}));
+    const business=await businessRsp.json();
+    assert.equal(businessRsp.status,200);assert.equal(business.data.connected,true);assert.equal(business.data.username,"fixture_business");
+    assert.deepEqual(business.data.rights,["can_manage_stories"]);
+    assert(!JSON.stringify(business).includes("fixture-bot-token")&&!JSON.stringify(business).includes("fixture-connection"));
     failV2=true;
     const partial=await invoke(header({...base,view:"history",fan_id:"123456"}));
     assert.equal(partial.status,200);assert((await partial.json()).data.partial);
