@@ -1,0 +1,14 @@
+{
+  "name": "twin-crm-telegram-read-relay",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "2.108.2",
+    "next": "15.5.19",
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  }
+}

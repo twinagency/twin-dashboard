@@ -11,7 +11,7 @@ const fan={id:"66666666-6666-4666-8666-666666666666",clone_id:clone,telegram_id:
 const base:ReadSpec={view:"fans",clone_id:clone,page:0,search:"",fan_id:null,before:null,days:30,media:"photo"};
 function header(read:unknown=base, aud=CRM_TELEGRAM_READ_AUDIENCE, creatorIds=[clone], sub=owner) {
   const now=Math.floor(Date.now()/1000);
-  const pay=Buffer.from(JSON.stringify({iss:"twin-crm",aud,sub,agency_id:agency,creator_ids:creatorIds,iat:now,exp:now+30,read})).toString("base64url");
+  const pay=Buffer.from(JSON.stringify({iss:"twin-crm",aud,sub,agency_id:agency,creator_ids:creatorIds,iat:now,exp:now+30,...(aud===CRM_TELEGRAM_AUDIENCE?{}:{read})})).toString("base64url");
   return "Bearer "+pay+"."+createHmac("sha256",secret).update(pay,"ascii").digest("base64url");
 }
 async function main(){
@@ -45,7 +45,8 @@ async function main(){
     if(table==="partner_agencies"){exact("id",agency);data={id:agency,name:"Moxy"};}
     else if(table==="agency_creators"){exact("agency_id",agency);data=assigned.map(clone_id=>({clone_id}));}
     else if(table==="clones"){
-      if(sel==="id,name"){within("id",clone);data=[{id:clone,name:"Fixture creator"}];}
+      if(sel==="id,name,status,engine,business_username"){within("id",clone);assert(u.searchParams.get("bot_token"));data=[{id:clone,name:"Fixture creator",status:"active",engine:"v2",business_username:"fixture"}];}
+      else if(sel==="id,name"){within("id",clone);data=[{id:clone,name:"Fixture creator"}];}
       else if(sel==="id,name,slug,engine,status,business_username"){exact("id",clone);assert(u.searchParams.get("bot_token"));data={id:clone,name:"Fixture creator",slug:"fixture",engine:"v2",status:"active",business_username:"fixture"};}
       else if(sel==="intake"){within("id",clone);data=[];}
       else if(sel==="bot_token"){exact("id",clone);data={bot_token:"fixture-bot-token"};}
@@ -91,11 +92,47 @@ async function main(){
     if (!["telegram_payout_earnings","telegram_payout_summary"].includes(table)&&!u.pathname.startsWith("/storage/"))assert.equal(method,"GET");
     return new Response(JSON.stringify(data),{headers:{"content-type":"application/json","content-range":"0-0/0"}});
   };
+  let relay: import("node:http").Server | undefined;
   try{
     const {__setViewerTermsOverrideForTests}=await import("../lib/platform-cut");
     __setViewerTermsOverrideForTests(async access=>{assert.deepEqual(access.cloneIds,[clone]);return {starMult:0.5,usdPerStar:0.02};});
     const {GET}=await import("../app/api/v1/crm-telegram-read/route");
-    const invoke=(authorization:string)=>GET(new Request("https://telegram.test/api/v1/crm-telegram-read",{headers:{Authorization:authorization}}));
+    let invoke=(authorization:string)=>GET(new Request("https://telegram.test/api/v1/crm-telegram-read",{headers:{Authorization:authorization}})) as Promise<Response>;
+    if(process.argv.includes("--relay")){
+      const {createReadRelay}=await import("../lib/crm-telegram-read-relay");
+      relay=createReadRelay();
+      const server=relay;
+      await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});
+      const address=server.address();
+      assert(address&&typeof address==="object");
+      const origin="http://127.0.0.1:"+address.port;
+      const route="/api/v1/crm-telegram-read", roster="/api/v1/crm-telegram-roster";
+      invoke=(authorization:string)=>original(origin+route,{headers:{Authorization:authorization}});
+      const plain=(path:string,init?:RequestInit)=>original(origin+path,init);
+      assert.equal((await plain("/healthz")).status,200);
+      assert.equal((await plain("/")).status,404);
+      assert.equal((await plain("/login")).status,404);
+      assert.equal((await plain("/api/v1/crm-telegram-command")).status,404);
+      assert.equal((await plain("/api/v1/crm-telegram-upload",{method:"POST",body:"fixture"})).status,405);
+      assert.equal((await plain(route+"?anything=1")).status,404);
+      assert.equal((await plain(route)).status,401);
+      assert.equal((await plain(roster)).status,401);
+      const disabled=process.env.TELEGRAM_CRM_WRITES_ENABLED;
+      process.env.TELEGRAM_CRM_WRITES_ENABLED="true";
+      assert.equal((await plain("/healthz")).status,503);
+      assert.equal((await invoke(header())).status,503);
+      if(disabled===undefined) delete process.env.TELEGRAM_CRM_WRITES_ENABLED;
+      else process.env.TELEGRAM_CRM_WRITES_ENABLED=disabled;
+      assert.equal(calls,0);
+      const rs=await plain(roster,{headers:{Authorization:header(base,CRM_TELEGRAM_AUDIENCE)}});
+      assert.equal(rs.status,200);
+      assert.equal(rs.headers.get("cache-control"),"private, no-store");
+      assert.deepEqual(await rs.json(),{agency_id:agency,creators:[{id:clone,name:"Fixture creator",status:"active",engine:"v2",bot_configured:true,business_configured:true}]});
+      const before=calls;
+      assert.equal((await plain(roster,{headers:{Authorization:header(base,CRM_TELEGRAM_READ_AUDIENCE)}})).status,401);
+      assert.equal(calls,before);
+      calls=0;
+    }
     assert.equal((await invoke(header(base,CRM_TELEGRAM_AUDIENCE))).status,401);
     assert.equal((await invoke(header(base,CRM_TELEGRAM_READ_AUDIENCE,[clone],"other"))).status,401);
     assert.equal((await invoke(header({...base,clone_id:foreign}))).status,400);
@@ -136,7 +173,10 @@ async function main(){
     const partial=await invoke(header({...base,view:"history",fan_id:"123456"}));
     assert.equal(partial.status,200);assert((await partial.json()).data.partial);
     assigned=[foreign];assert.equal((await invoke(header(base))).status,403);
-    console.log("Telegram read route: all eleven views, identity, current assignments, V2 merge, partial data, net Stars, media and projection checks passed");
-  }finally{globalThis.fetch=original;}
+    console.log("Telegram read route"+(relay?" (isolated HTTP relay)": "")+": all eleven views, identity, current assignments, V2 merge, partial data, net Stars, media and projection checks passed");
+  }finally{
+    globalThis.fetch=original;
+    if(relay){relay.closeAllConnections();await new Promise<void>(resolve=>relay!.close(()=>resolve()));}
+  }
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});
