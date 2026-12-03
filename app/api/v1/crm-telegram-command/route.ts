@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
 import { createHash } from "node:crypto";
 import { bridgeConfig,verifyBridgeRequest } from "@/lib/crm-telegram-bridge";
-import { agencyIdentityById } from "@/lib/agency-identity";
-import { agencyCanManage } from "@/lib/agency-management-policy";
-import { COMMAND_AUDIENCE,commandOf,writeCapabilityEnabled } from "@/lib/crm-telegram-command-model";
+import { mappedTelegramManager } from "@/lib/crm-telegram-manager";
+import { COMMAND_AUDIENCE,commandOf,writeCapabilityEnabled,isFileAction } from "@/lib/crm-telegram-command-model";
 import { processTelegramCommand,ReceiptError } from "@/lib/crm-telegram-command-receipts";
 
 export const runtime="nodejs";
@@ -29,11 +28,11 @@ export async function POST(request:Request){
     raw=Buffer.concat(chunks);
   }catch{return failure(400);}
   const command=commandOf(claims,raw);
-  if(!command)return failure(400);
+  if(!command||command.mode==="execute"&&isFileAction(command.action))return failure(400);
   if(command.mode==="execute"&&!writeCapabilityEnabled(command.action))return failure(403);
   try{
-    const agency=await agencyIdentityById(claims.agency_id);
-    if(!agency||!agency.cloneIds.includes(command.clone_id)||!agencyCanManage({...agency,canManage:true}))return failure(403);
+    const agency=await mappedTelegramManager(claims.agency_id,command.clone_id);
+    if(!agency)return failure(403);
     const receipt=await processTelegramCommand(agency,claims.sub,command,createHash("sha256").update(raw).digest("hex"));
     return NextResponse.json(receipt,{headers});
   }catch(error){return failure(error instanceof ReceiptError?error.status:503);}

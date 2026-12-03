@@ -67,13 +67,15 @@ async function main(){
     }
     else if(table==="photo_bundles"){
       if(sel==="photo_bundle_items(storage_path)"){within("clone_id",clone);data=[{photo_bundle_items:[{storage_path:"fixture/a.png"}]}];}
-      else {exact("clone_id",clone);scoped();data=[{id:media,name:"Fixture bundle",caption:"Fixture description",star_price:40,created_at:stamp,photo_bundle_items:[{id:media,storage_path:"fixture/a.png",sort_order:0}]}];}
+      else {exact("clone_id",clone);scoped();const bundle={id:media,name:"Fixture bundle",caption:"Fixture description",star_price:40,created_at:stamp,photo_bundle_items:[{id:media,storage_path:"fixture/a.png",sort_order:0}]};if(u.searchParams.has("id")){exact("id",media);assert.equal(u.searchParams.get("photo_bundle_items.limit"),"41");data=bundle;}else data=[bundle];}
     }
     else if(u.pathname==="/storage/v1/object/sign/media"){
       assert.equal(method,"POST");assert.deepEqual(JSON.parse(String(init?.body)).paths,["fixture/a.png"]);
       data=[{path:"fixture/a.png",signedURL:"/object/sign/media/fixture/a.png?token=fixture"}];
     }
+    else if(table==="intent_offer_events"){exact("clone_id",clone);scoped();data=[{id:media,event_type:"delivered",created_at:stamp}];}
     else if(table==="video_sequences"){exact("clone_id",clone);scoped();data=[{id:media,title:"Fixture sequence",created_at:stamp,video_sequence_revisions:[{revision_no:1,state:"published"}]}];}
+    else if(table==="fan_profiles"){exact("user_id",fan.id);data={summary:"Fixture conversation summary",private:"omitted"};}
     else if(table==="star_transactions"){exact("clone_id",clone);scoped();data=[{id:media,clone_id:clone,telegram_id:123456,kind:"tip",amount_stars:100,paid_at:stamp,invoice_payload:"tip"}];}
     else if(table==="telegram_payout_earnings"||table==="telegram_payout_summary"){
       assert.equal(method,"POST");assert.deepEqual(JSON.parse(String(init?.body)).p_clone_ids,[clone]);data=table.endsWith("earnings")?[{clone_id:clone,stars:100}]:[];
@@ -100,16 +102,18 @@ async function main(){
     assert.equal((await invoke(header({...base,view:"history"}))).status,400);
     assert.equal(calls,0);
     for(const view of READ_VIEWS){
-      const spec={...base,view,fan_id:view==="history"?"123456":null};
+      const spec={...base,view,fan_id:view==="history"?"123456":null,resource_id:view==="bundle_items"?media:null};
       const rsp=await invoke(header(spec));const result=await rsp.json();
       assert.equal(rsp.status,200,JSON.stringify({view,result,requested}));
       assert.equal(rsp.headers.get("cache-control"),"private, no-store");
       assert.equal(result.agency_id,agency);assert.equal(result.clone_id,clone);assert.equal(result.view,view);
       const d=result.data;
       if(view==="fans"){assert.equal(d.items.length,2);assert.equal(d.items.find((x:any)=>x.telegram_id==="123456").net_stars,50);assert.equal(d.items.find((x:any)=>x.telegram_id==="123457").net_stars,null);}
-      if(view==="history"){assert.equal(d.items.length,2);assert.deepEqual(d.items.map((x:any)=>x.source),["v1","v2"]);}
+      if(view==="history"){assert.equal(d.items.length,2);assert.deepEqual(d.items.map((x:any)=>x.source),["v1","v2"]);assert.deepEqual(d.purchase_history,[{id:media,at:stamp,kind:"tip",net_stars:50,adjustment:false}]);assert.equal(d.conversation_summary,"Fixture conversation summary");assert(!JSON.stringify(d).includes("omitted"));}
       if(view==="vault"){assert.equal(d.items[0].name,"Fixture image");assert(d.items[0].preview_url?.startsWith("https://telegram-fixture.supabase.co/storage/v1/object/sign/media/"));}
-      if(view==="earnings"){assert.equal(d.net_stars,50);assert.equal(d.estimated_usd_cents,100);}
+      if(view==="flows"){assert.deepEqual(d.activity,[{type:"delivered",count:1,last_at:stamp}]);assert.equal(d.activity_partial,false);}
+      if(view==="bundle_items"){assert.equal(d.bundle_id,media);assert.equal(d.items.length,1);assert(d.items[0].preview_url);}
+      if(view==="earnings"){assert.equal(d.net_stars,50);assert.equal(d.estimated_usd_cents,100);assert.equal(d.payment_stars,50);assert.equal(d.repeat_buyers,0);assert.deepEqual(d.breakdown,[{kind:"tip",net_stars:50,sales:1}]);}
       if(view==="payouts"){assert.equal(d.earned_usd_cents,100);assert.equal(d.total,0);}
       if(view==="activity"){assert(!JSON.stringify(d).includes("private details"));}
       if(view==="onboarding"){assert.equal(d.accounts[0].questionnaire_completed,null);assert(!JSON.stringify(d).includes("not-projected"));}
@@ -132,7 +136,7 @@ async function main(){
     const partial=await invoke(header({...base,view:"history",fan_id:"123456"}));
     assert.equal(partial.status,200);assert((await partial.json()).data.partial);
     assigned=[foreign];assert.equal((await invoke(header(base))).status,403);
-    console.log("Telegram read route: all ten views, identity, current assignments, V2 merge, partial data, net Stars, media and projection checks passed");
+    console.log("Telegram read route: all eleven views, identity, current assignments, V2 merge, partial data, net Stars, media and projection checks passed");
   }finally{globalThis.fetch=original;}
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

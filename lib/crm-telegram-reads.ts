@@ -3,7 +3,7 @@ import { withDashboardAccess } from "./dashboard-access";
 import { supabaseAdmin } from "./supabase";
 import { serviceClient } from "./supabase-service";
 import { selectAllRowsParallel } from "./select-all";
-import { fanKey, fanMatches, sortFans, inboxCursor, parseInboxCursor, type InboxClone, type InboxFan, type InboxMessage } from "./live-telegram-model";
+import { fanKey, fanMatches, sortFans, isStoredFan, inboxCursor, parseInboxCursor, type InboxClone, type InboxFan, type InboxMessage } from "./live-telegram-model";
 import { loadTelegramHistory, loadV2Fans } from "./live-telegram";
 import { dedupeStarRows } from "./star-dedupe";
 import { rollupRevenueLedger, type RevenueLedgerRow } from "./revenue-ledger";
@@ -85,10 +85,40 @@ async function previewUrls(paths: (string | null)[]) {
   return urls;
 }
 
+type PurchaseRow = RevenueLedgerRow & { id: string; kind: string | null; paid_at: string };
+async function fanContext(clone: Clone, selected: InboxFan) {
+  const stored = isStoredFan(selected.id);
+  const ledgerQuery = () => {
+    const query = supabaseAdmin.from("star_transactions")
+      .select("id,clone_id,telegram_id,kind,amount_stars,paid_at,invoice_payload")
+      .eq("clone_id", clone.id);
+    return (stored
+      ? query.or(`user_id.eq.${selected.id},telegram_id.eq.${selected.telegram_id}`)
+      : query.eq("telegram_id", selected.telegram_id)).order("paid_at", {ascending:false}).order("id");
+  };
+  const [ledger, profile] = await Promise.all([
+    selectAllRowsParallel<PurchaseRow>(ledgerQuery, {maxRows:5000,label:"CRM Telegram fan purchases"}),
+    stored ? supabaseAdmin.from("fan_profiles").select("summary").eq("user_id", selected.id).maybeSingle() : Promise.resolve({data:null,error:null}),
+  ]);
+  const rollup = rollupRevenueLedger(dedupeStarRows(ledger.rows));
+  return {
+    purchase_history: rollup.rows.slice(0,100).map(row=>({
+      id:String(row.id), at:row.paid_at, kind:text(row.kind), net_stars:row.stars, adjustment:row.adjustment,
+    })),
+    purchase_history_more: ledger.truncated || rollup.rows.length > 100,
+    purchase_history_partial: ledger.truncated,
+    conversation_summary: profile.error ? null : text(profile.data?.summary),
+    summary_unavailable: Boolean(profile.error),
+  };
+}
+
 async function history(clone: Clone, spec: ReadSpec) {
   if (spec.before && !parseInboxCursor(spec.before)) throw new WorkspaceReadError(400);
   const selected = await selectedFan(clone, spec.fan_id!);
-  const page = await loadTelegramHistory(clone, Number(spec.fan_id), { before: spec.before || undefined });
+  const [page, context] = await Promise.all([
+    loadTelegramHistory(clone, Number(spec.fan_id), { before: spec.before || undefined }),
+    spec.before ? Promise.resolve(null) : fanContext(clone, selected),
+  ]);
   const rows: InboxMessage[] = page.rows;
   const media = new Map<string, { kind: string; path: string | null }>();
   for (const [kind, table, columns] of [
@@ -104,6 +134,7 @@ async function history(clone: Clone, spec: ReadSpec) {
   const urls = await previewUrls([...media.values()].map(row => row.path));
   return {
     fan: fanSummary(selected), partial: page.unavailable, has_more: page.hasMore,
+    ...(context ?? {}),
     before: page.rows.length ? inboxCursor(page.rows[0]) : null,
     items: rows.map(row => {
       const attachment = typeof row.meta?.media_id === "string" ? media.get(row.meta.media_id) : undefined;
@@ -134,6 +165,25 @@ async function vault(clone: Clone, spec: ReadSpec) {
   }), page: spec.page, page_size: PAGE, has_more: rows.length > PAGE };
 }
 
+async function bundleItems(clone:Clone,spec:ReadSpec){
+  const start=spec.page*PAGE;
+  // Only embed items through the creator-owned parent, as the original
+  // agency storage and query boundary requires.
+  const result=await supabaseAdmin.from("photo_bundles")
+    .select("id,name,photo_bundle_items(id,storage_path,sort_order)")
+    .eq("clone_id",clone.id).eq("id",spec.resource_id!)
+    .order("sort_order",{referencedTable:"photo_bundle_items"})
+    .order("id",{referencedTable:"photo_bundle_items"})
+    .range(start,start+PAGE,{referencedTable:"photo_bundle_items"}).maybeSingle();
+  if(result.error)throw new WorkspaceReadError(503);
+  if(!result.data||result.data.id!==spec.resource_id)throw new WorkspaceReadError(404);
+  const rows=(result.data.photo_bundle_items??[]) as unknown as Row[];
+  const visible=rows.slice(0,PAGE);
+  const urls=await previewUrls(visible.map(mediaPath));
+  return {bundle_id:String(result.data.id),name:text(result.data.name)||"Bundle",page:spec.page,page_size:PAGE,has_more:rows.length>PAGE,
+    items:visible.map(item=>({id:String(item.id),position:num(item.sort_order),preview_url:urls.get(text(item.storage_path)??"")??null}))};
+}
+
 const SETTING_LABELS: Record<string, string> = {
   status:"Creator status", ai_mode:"AI mode", photos_enabled:"Photos", videos_enabled:"Videos", voice_enabled:"Voice",
   bundles_enabled:"Bundles", tips_enabled:"Tips", charge_messages:"Charge messages", starting_credits:"Starting credits",
@@ -142,6 +192,12 @@ const SETTING_LABELS: Record<string, string> = {
   emojis_enabled:"Emojis", smart_paywall_enabled:"Smart paywall", discounts_enabled:"Discounts",
   subscriptions_enabled:"Subscriptions", timezone:"Time zone", drip_enabled:"Campaigns",
   winback_lapse_days:"Winback lapse days", followup_after_minutes:"Follow-up delay (minutes)",
+  video_vision_enabled:"Video vision", live_captions_enabled:"Live captions", reactions_enabled:"Reactions",
+  read_receipts_enabled:"Read receipts", message_effects_enabled:"Message effects", emoji_amount:"Emoji amount",
+  warmth_level:"Warmth", curiosity_level:"Curiosity", playfulness_level:"Playfulness", attentiveness_level:"Attentiveness",
+  voice_accent:"Voice accent", voice_pace:"Voice pace", voice_texture:"Voice texture", voice_stability:"Voice stability",
+  voice_similarity:"Voice similarity", voice_style:"Voice style", voice_speed:"Voice speed", voice_speaker_boost:"Voice speaker boost",
+  voice_cooldown_turns:"Voice cooldown turns", random_voice_enabled:"Random voice", random_voice_chance:"Random voice chance",
 };
 function settingsOf(row: Row, labels: Record<string, string>) {
   return Object.entries(labels).map(([key, label]) => {
@@ -156,15 +212,30 @@ async function settings(clone: Clone) {
 }
 
 async function flows(clone: Clone) {
-  const [config, sequences] = await Promise.all([
-    supabaseAdmin.from("clones").select("drip_enabled,drip_steps,onboarding_steps,followup_after_minutes,winback_lapse_days,onboarding_free_preview_enabled").eq("id", clone.id).maybeSingle(),
+  const from=new Date(Date.now()-7*86400000).toISOString();
+  const flowLabels={drip_enabled:"Campaigns",followup_after_minutes:"Follow-up delay (minutes)",winback_lapse_days:"Winback lapse days",onboarding_free_preview_enabled:"Free onboarding preview",
+    campaign_captions_off:"Campaign captions off",funnel_policy:"Funnel policy",intent_rejection_cooldown_messages:"Rejection cooldown (messages)",
+    intent_post_purchase_cooldown_minutes:"After-purchase cooldown (minutes)",intent_natural_triggers:"Natural triggers",
+    intent_direct_purchase_override:"Direct purchase override",intent_fallback_offer_after_messages:"Fallback after messages",intent_max_ignored_offers:"Maximum ignored offers"};
+  const [config, sequences, activity] = await Promise.all([
+    supabaseAdmin.from("clones").select([...Object.keys(flowLabels),"drip_steps","onboarding_steps"].join(",")).eq("id", clone.id).maybeSingle(),
     selectAllRowsParallel<Row>(() => supabaseAdmin.from("video_sequences").select("id,title,created_at,video_sequence_revisions(id,revision_no,state)").eq("clone_id", clone.id).order("id"), { maxRows: 2000, label: "CRM Telegram sequences" }),
+    selectAllRowsParallel<Row>(()=>supabaseAdmin.from("intent_offer_events").select("id,event_type,created_at").eq("clone_id",clone.id).gte("created_at",from).order("id"),{maxRows:20000,label:"CRM Telegram automation activity"}),
   ]);
   if (config.error || !config.data || sequences.truncated) throw new WorkspaceReadError(503);
   const row = config.data as Row;
   const onboarding = Array.isArray(row.onboarding_steps) ? row.onboarding_steps : [];
+  const counts=new Map<string,{type:string;count:number;last_at:string|null}>();
+  for(const event of activity.rows){
+    const type=text(event.event_type)??"Other",at=text(event.created_at);
+    const entry=counts.get(type)??{type,count:0,last_at:null};
+    entry.count++;
+    if(at&&(!entry.last_at||at>entry.last_at))entry.last_at=at;
+    counts.set(type,entry);
+  }
   return {
-    settings: settingsOf(row, { drip_enabled:"Campaigns", followup_after_minutes:"Follow-up delay (minutes)", winback_lapse_days:"Winback lapse days", onboarding_free_preview_enabled:"Free onboarding preview" }),
+    settings: settingsOf(row,flowLabels),
+    activity_from:from,activity_partial:activity.truncated,activity:[...counts.values()].sort((a,b)=>a.type.localeCompare(b.type)),
     drip_steps: campaignStepsOf(row.drip_steps).map((step, index) => ({ position: index+1, type: step.type, timing: String(step.after_hours) + "h after last fan message" })),
     onboarding_steps: onboarding.map((step: Row, index: number) => ({ position: index+1, type: text(step?.type) || "Step", timing: num(step?.after_minutes) === null ? null : String(step.after_minutes) + " min" })),
     sequences: sequences.rows.map(seq => ({ id: String(seq.id), title: text(seq.title) || "Sequence", created_at: text(seq.created_at), revisions: (Array.isArray(seq.video_sequence_revisions) ? seq.video_sequence_revisions : []).map((rev: Row) => ({ number: num(rev.revision_no), state: text(rev.state) })) })),
@@ -188,7 +259,17 @@ async function earnings(clone: Clone, spec: ReadSpec, access: AgencyIdentity) {
     const day = daily.get(date) ?? { date, net_stars: 0, sales: 0 };
     day.net_stars += row.stars; day.sales += Number(row.paidOrder); daily.set(date,day);
   }
+  const breakdown = new Map<string,{kind:string;net_stars:number;sales:number}>();
+  for (const row of rollup.rows) {
+    const kind = row.adjustment ? "Adjustment" : text(row.kind) || "Other";
+    const entry = breakdown.get(kind) ?? {kind, net_stars:0, sales:0};
+    entry.net_stars += row.stars;
+    entry.sales += Number(row.paidOrder);
+    breakdown.set(kind, entry);
+  }
   return { from: start, to: end, net_stars: rollup.netStars, sales: rollup.sales, buyers: rollup.fleetPaidOrdersPerFan.size,
+    payment_stars: rollup.grossPaymentStars, repeat_buyers: [...rollup.fleetPaidOrdersPerFan.values()].filter(count=>count>1).length,
+    breakdown: [...breakdown.values()].sort((a,b)=>a.kind.localeCompare(b.kind)),
     estimated_usd_cents: Math.round(rollup.netStars * terms.usdPerStar * 100), daily: [...daily.values()].sort((a,b)=>a.date.localeCompare(b.date)) };
 }
 async function payouts(clone: Clone, spec: ReadSpec, access: AgencyIdentity) {
@@ -264,6 +345,7 @@ export async function readTelegramWorkspace(agency: AgencyIdentity, spec: ReadSp
       case "fans": return fans(clone,spec);
       case "history": return history(clone,spec);
       case "vault": return vault(clone,spec);
+      case "bundle_items": return bundleItems(clone,spec);
       case "settings": return settings(clone);
       case "flows": return flows(clone);
       case "earnings": return earnings(clone,spec,access);
