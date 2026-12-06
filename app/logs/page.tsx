@@ -1,4 +1,6 @@
 import { supabaseAdmin } from "@/lib/supabase";
+import { notFound } from "next/navigation";
+import { getDashboardAccess } from "@/lib/dashboard-access";
 import { getCloneScope } from "@/lib/clone-scope";
 import { Card } from "@/components/ui/card";
 import { AutoRefresh } from "./AutoRefresh";
@@ -263,7 +265,10 @@ export default async function LogsPage({
   // The Spend tab reads usage_events itself (lib/spend-data.ts, paged, whole
   // window) - the activity fetch below is skipped entirely rather than run
   // and thrown away.
+  // Spend is our AI cost: internal admin only. Any agency or creator access (or a failed lookup, which throws) gets no page.
+  const isAdmin = (await getDashboardAccess()) === null;
   if (view === "spend") {
+    if (!isAdmin) notFound();
     return (
       <div className="dashboard-page text-ink">
         <Tabs active="spend" activityHref={buildActivityHref(sp)} />
@@ -306,7 +311,7 @@ export default async function LogsPage({
   return (
     <div className="dashboard-page text-ink">
       <AutoRefresh />
-      <Tabs active="activity" spendHref={buildSpendHref(sp)} />
+      {isAdmin && <Tabs active="activity" spendHref={buildSpendHref(sp)} />}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-white/90 p-3 shadow-[var(--shadow-card)] backdrop-blur-xl">
         <LogFilters tech={tech} level={level} q={q} clone={sp.clone} fan={sp.fan} fanUser={sp.fanUser} fanLabel={sp.fanLabel} />
         <span className="shrink-0 rounded-full bg-elev px-2.5 py-1 text-[11px] font-medium text-muted">Refreshes every 30s</span>
