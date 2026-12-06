@@ -111,7 +111,7 @@ export async function POST(req: NextRequest) {
     // Reply as soon as the file is staged; compression and pricing run after
     // the response, so a long iPhone video never trips the proxy timeout and
     // the page never retries (and duplicates) a file that is still processing.
-    if (false)
+    if (jobs >= MAX_INGESTS + MAX_WAITING)
       return await refuse("Too many uploads are processing. Please try again in a few minutes.", 429, `${file.name}, queue full`);
     const job = staged;
     staged = undefined;
