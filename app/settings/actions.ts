@@ -27,11 +27,10 @@ export async function saveApiKeys(fd: FormData) {
   for (const { key } of API_KEY_FIELDS) {
     const v = String(fd.get(key) ?? "").trim();
     if (!v) continue; // blank = keep the existing key (don't wipe it)
-    if (v === "__CLEAR__") {
-      await supabaseAdmin.from("app_settings").delete().eq("key", key);
-      continue;
-    }
-    await supabaseAdmin.from("app_settings").upsert({ key, value: v, updated_at: now });
+    const { error } = v === "__CLEAR__"
+      ? await supabaseAdmin.from("app_settings").delete().eq("key", key)
+      : await supabaseAdmin.from("app_settings").upsert({ key, value: v, updated_at: now });
+    if (error) throw new Error(`${key} was not saved: ${error.message}`);
   }
   revalidatePath("/settings");
   await invalidateCloneCaches();
@@ -207,11 +206,21 @@ export async function setCloneUsesDefault(cloneId: string, usesDefault: boolean)
 // given clones immediately, independent of Save (e.g. syncing a clone that
 // just got switched from custom back to default, without editing the
 // template itself). Does not change any clone's uses_default_config.
+// The push writes onto EXISTING clones, so it reads the saved row strictly: a missing or unparseable row refuses
+// (getCloneDefaults would answer built-ins nobody saved, including money values).
+async function savedCloneDefaults(): Promise<Record<string, unknown>> {
+  const { data, error } = await supabaseAdmin.from("app_settings").select("value").eq("key", CLONE_DEFAULTS_KEY).maybeSingle();
+  if (error) throw new Error(`Could not load fleet defaults: ${error.message}`);
+  let saved: unknown = null;
+  try { saved = data?.value ? JSON.parse(String(data.value)) : null; } catch { /* unparseable = not saved */ }
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("No saved fleet defaults. Save them before pushing to clones.");
+  return effective(saved);
+}
+
 export async function pushDefaultsToClones(cloneIds: string[]): Promise<void> {
   await guardDashboardAction("app/settings/actions.ts#pushDefaultsToClones", [cloneIds]);
   if (!cloneIds.length) return;
-  const defaults = await getCloneDefaults();
-  await applyConfigToClones(cloneIds, effective(defaults));
+  await applyConfigToClones(cloneIds, await savedCloneDefaults());
   revalidatePath("/settings");
   revalidatePath("/clones");
   for (const id of cloneIds) revalidatePath(`/clones/${id}`);

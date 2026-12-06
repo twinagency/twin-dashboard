@@ -38,6 +38,7 @@ async function main() {
   const mutations = load("app/creator-management/actions.ts", {
     "@/lib/internal-admin": guard, "next/cache": { revalidatePath: () => {} },
     "@/lib/agency-management": { guardDashboardAction: async () => {} }, "@/lib/supabase": { supabaseAdmin: db },
+    "@/lib/creator-dashboard-identity": { creatorAccountStatusAllowsAccess: () => false },
   });
   for (const audience of [{}, { [CREATOR_SESSION_COOKIE]: "creator-only" }, { [AGENCY_COOKIE]: "agency-only" }, { [SESSION_COOKIE]: "broken.token" }, { [SESSION_COOKIE]: admin, [CREATOR_SESSION_COOKIE]: "creator-only" }, { [SESSION_COOKIE]: admin, [AGENCY_COOKIE]: "agency-only" }]) {
     jar = audience;
